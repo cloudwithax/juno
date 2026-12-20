@@ -72,7 +72,11 @@ private val SYSTEM_ALIASES = mapOf(
 
 fun systemCandidates(console: String?): List<String> {
     if (console.isNullOrBlank()) return emptyList()
-    val stripped = console.replace(Regex("\\s*\\([^)]*\\)"), "").trim()
+    val stripped = console
+        .replace(Regex("\\s*\\[[^]]*]"), "")
+        .replace(Regex("\\s*\\([^)]*\\)"), "")
+        .replace(Regex("\\s*-\\s*(?:NKit\\s+RVZ|WUX|RVZ|WBFS|CHD|ISO|BIN|CIA).*$", RegexOption.IGNORE_CASE), "")
+        .trim()
     val set = LinkedHashSet<String>()
     SYSTEM_ALIASES[stripped.lowercase()]?.let { set.add(it) }
     set.add(stripped)
@@ -82,11 +86,14 @@ fun systemCandidates(console: String?): List<String> {
 
 fun titleCandidates(fileName: String): List<String> {
     val noExt = fileName.substringAfterLast('/').substringBeforeLast('.').replace(Regex("\\s+"), " ").trim()
+    val noRev = noExt.replace(Regex("\\s*\\((?:Disc|Side|Rev|Track)[^)]*\\)"), "").trim()
+    val base = noExt.substringBefore(" (").trim()
     val c = LinkedHashSet<String>()
     c.add(noExt)
-    c.add(noExt.replace(Regex("\\s*\\((?:Disc|Side|Rev|Track)[^)]*\\)"), "").trim())
-    c.add(noExt.substringBefore(" (").trim())
-    return c.filter { it.isNotBlank() }.take(3).toList()
+    c.add(noRev)
+    if (noRev.contains("(USA,")) c.add("$base (USA)")
+    c.add(base)
+    return c.filter { it.isNotBlank() }.take(4).toList()
 }
 
 fun artUrls(console: String?, fileName: String, snap: Boolean, max: Int = 4): List<String> {

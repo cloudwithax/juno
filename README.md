@@ -29,7 +29,9 @@ search ──▶ /v1/api/rom/search ──▶ file id + collection infohash + fi
 
 - **Discover** — a streaming-style home screen: hero record plus shelves for Mario, Sonic, Pokémon,
   Zelda, Final Fantasy and Street Fighter, cached on disk so it opens instantly.
-- **Search** — full archive search with collection / console / region filters and poster-grid results.
+- **Search** — game-first archive search with per-system size filtering (hides tiny stubs,
+  soundtracks, videos, manuals, and DLC by default), collection / console / region filters, and
+  poster-grid results.
 - **Record page** — size, region, maker, CRC32/MD5/SHA-1, "more like this", and a one-tap download.
 - **Transfers** — live progress, rate, peer count, pause / resume / retry / cancel, and the
   destination each file went to.
@@ -39,6 +41,8 @@ search ──▶ /v1/api/rom/search ──▶ file id + collection infohash + fi
 - **Destination of your choice** — built-in folder browser for internal storage and SD cards
   (with folder creation), plus optional auto-sorting into Rocknix/JELOS/ArkOS/Batocera console
   folders.
+- **Built-in OTA updates** — checks [GitHub Releases](https://github.com/cloudwithax/juno/releases/latest)
+  for new versions, verifies the APK's SHA-256 digest, and launches Android's package installer in-app.
 - **Polite by default** — Wi-Fi only (toggleable), optional speed cap, shelf cache with a 6-hour
   freshness window, and 429 back-off so the archive isn't hammered.
 
@@ -75,7 +79,8 @@ Kotlin + Jetpack Compose (Material 3) on top of [libtorrent4j](https://github.co
 
 | Path | What lives there |
 |---|---|
-| `data/MinervaApi.kt` | archive client: search, filters, detail page, torrent files, 429 back-off |
+| `data/MinervaApi.kt`, `data/GameFilter.kt` | archive client, game-first ranking, per-system size floors, 429 back-off |
+| `data/AppUpdater.kt` | GitHub Releases OTA checker, streaming APK download, SHA-256 verification, installer handoff |
 | `data/Models.kt`, `data/Store.kt` | records, task journal (`tasks.json`), shelf cache, settings |
 | `torrent/TorrentEngine.kt` | one libtorrent session, single-file priorities, resume data |
 | `service/DownloadService.kt` | foreground transfer orchestration, verification, direct/SAF copy, archive extraction |

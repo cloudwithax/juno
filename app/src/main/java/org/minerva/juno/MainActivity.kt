@@ -59,6 +59,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import org.minerva.juno.data.AppUpdater
 import org.minerva.juno.data.Downloads
 import org.minerva.juno.data.MinervaApi
 import org.minerva.juno.data.RomDetail
@@ -75,6 +76,7 @@ import org.minerva.juno.ui.SearchScreen
 import org.minerva.juno.ui.SearchState
 import org.minerva.juno.ui.SettingsScreen
 import org.minerva.juno.ui.SettingsState
+import org.minerva.juno.ui.UpdateState
 import org.minerva.juno.ui.formatDestinationPath
 import org.minerva.juno.ui.theme.Accent
 import org.minerva.juno.ui.theme.Archivo
@@ -120,6 +122,7 @@ class MainActivity : ComponentActivity() {
                 val searchState = remember { SearchState() }
                 val downloadsListState = remember { LazyListState() }
                 val settingsState = remember { SettingsState() }
+                val updateState = remember { UpdateState() }
 
                 fun chooseDestination(thenDownload: RomDetail? = null) {
                     pendingDownload = thenDownload
@@ -158,6 +161,13 @@ class MainActivity : ComponentActivity() {
                                 pendingCardDownload = null
                                 enqueue(queued)
                             }
+                            val readyApk = updateState.readyApk
+                            if (updateState.awaitingInstallPermission && readyApk != null &&
+                                AppUpdater.canInstallPackages(this@MainActivity)
+                            ) {
+                                updateState.awaitingInstallPermission = false
+                                runCatching { AppUpdater.installApk(this@MainActivity, readyApk) }
+                            }
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(obs)
@@ -174,17 +184,34 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 LaunchedEffect(Unit) { handleLink(intent?.data?.toString()) }
+                LaunchedEffect(Unit) {
+                    if (updateState.latest == null && !updateState.checking) {
+                        updateState.checking = true
+                        catching { AppUpdater.checkLatest() }
+                            .onSuccess { info ->
+                                updateState.latest = info
+                                updateState.updateAvailable = AppUpdater.isNewer(info.version)
+                            }
+                        updateState.checking = false
+                    }
+                }
 
                 Box(Modifier.fillMaxSize()) {
-                    Shell(nav) { padding ->
+                    Shell(nav, hasUpdate = updateState.updateAvailable) { padding ->
                         NavHost(
                             navController = nav,
                             startDestination = "home",
                             modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
                         ) {
                             composable("home") {
+                                val banner = updateState.latest?.takeIf {
+                                    updateState.updateAvailable && updateState.bannerDismissedTag != it.tag
+                                }
                                 DiscoverScreen(
                                     state = discoverState,
+                                    availableUpdate = banner,
+                                    onOpenUpdate = { navigateTab(nav, "settings") },
+                                    onDismissUpdate = { updateState.bannerDismissedTag = banner?.tag },
                                     onOpenRom = { id -> nav.navigate("detail/$id") },
                                     onSearch = { navigateTab(nav, "search") },
                                     onTransfers = { navigateTab(nav, "downloads") },
@@ -239,6 +266,7 @@ class MainActivity : ComponentActivity() {
                             composable("settings") {
                                 SettingsScreen(
                                     state = settingsState,
+                                    updateState = updateState,
                                     destinationLabel = destLabel,
                                     onChooseDestination = { chooseDestination() },
                                     onGrantCardAccess = {
@@ -456,7 +484,11 @@ private fun navigateTab(nav: NavHostController, route: String) {
  * Warm, calm bottom bar with soft rounded apricot pill indicator.
  */
 @Composable
-private fun Shell(nav: NavHostController, content: @Composable (androidx.compose.foundation.layout.PaddingValues) -> Unit) {
+private fun Shell(
+    nav: NavHostController,
+    hasUpdate: Boolean = false,
+    content: @Composable (androidx.compose.foundation.layout.PaddingValues) -> Unit,
+) {
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
     val prevRoute = nav.previousBackStackEntry?.destination?.route
@@ -520,6 +552,16 @@ private fun Shell(nav: NavHostController, content: @Composable (androidx.compose
                                             maxLines = 1,
                                         )
                                     }
+                                }
+                                if (tab.route == "settings" && hasUpdate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 4.dp, end = 10.dp)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Accent)
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(3.dp))

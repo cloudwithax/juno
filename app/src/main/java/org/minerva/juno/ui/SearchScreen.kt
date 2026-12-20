@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.minerva.juno.catching
 import org.minerva.juno.data.Filters
+import org.minerva.juno.data.GameFilter
 import org.minerva.juno.data.MinervaApi
 import org.minerva.juno.data.SearchHit
 import org.minerva.juno.readable
@@ -76,8 +77,6 @@ import org.minerva.juno.ui.theme.Panel
 import org.minerva.juno.ui.theme.PanelHi
 import org.minerva.juno.ui.theme.Title
 
-private const val PAGE = 100
-
 private val suggestions = listOf(
     "Mario", "Zelda", "Sonic", "Pokémon", "Final Fantasy",
     "Metroid", "Castlevania", "Street Fighter", "Chrono Trigger", "Tetris",
@@ -92,6 +91,8 @@ class SearchState {
     var region by mutableStateOf<String?>(null)
     var results by mutableStateOf<List<SearchHit>>(emptyList())
     var offset by mutableStateOf(0)
+    var nextOffset by mutableStateOf(0)
+    var hasMore by mutableStateOf(false)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var showFilters by mutableStateOf(false)
@@ -124,15 +125,23 @@ fun SearchScreen(
         state.error = null
         if (q.length < 3) {
             state.results = emptyList()
+            state.hasMore = false
+            state.nextOffset = 0
             state.loading = false
             state.lastSearchKey = key
             return@LaunchedEffect
         }
         state.loading = true
         delay(300)
-        catching { MinervaApi.search(q, state.offset, state.group, state.console, state.region) }
-            .onSuccess { hits ->
-                state.results = if (state.offset == 0) hits else state.results + hits
+        catching { MinervaApi.searchGames(q, state.offset, state.group, state.console, state.region) }
+            .onSuccess { page ->
+                state.results = if (state.offset == 0) {
+                    page.hits
+                } else {
+                    (state.results + page.hits).distinctBy { it.id }
+                }
+                state.hasMore = page.hasMore
+                state.nextOffset = page.nextOffset
                 state.lastSearchKey = key
             }
             .onFailure { state.error = it.readable("Search failed") }
@@ -258,6 +267,8 @@ fun SearchScreen(
             }
         }
 
+        val visibleResults = state.results.filterNot { GameFilter.isRejectedSmall(it.id) }
+
         Box(Modifier.fillMaxSize()) {
             when {
                 state.query.isBlank() -> Suggestions { state.query = it; state.offset = 0 }
@@ -266,7 +277,7 @@ fun SearchScreen(
                     title = "Keep typing…",
                     body = "Enter at least 3 letters to search the library.",
                 )
-                state.loading && state.results.isEmpty() -> Column(
+                state.loading && visibleResults.isEmpty() -> Column(
                     Modifier.fillMaxSize().padding(top = 64.dp, start = 32.dp, end = 32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -286,7 +297,7 @@ fun SearchScreen(
                     title = "Couldn't search right now",
                     body = state.error!!,
                 )
-                state.results.isEmpty() -> EmptyState(
+                visibleResults.isEmpty() -> EmptyState(
                     icon = Icons.Outlined.Search,
                     title = "No games found",
                     body = "Try another title or clear a filter.",
@@ -298,7 +309,7 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    items(state.results, key = { it.id }) { hit ->
+                    items(visibleResults, key = { it.id }) { hit ->
                         GameTile(
                             path = hit.fullPath,
                             console = hit.displayConsole,
@@ -306,11 +317,11 @@ fun SearchScreen(
                             modifier = Modifier.clickable { onOpenRom(hit.id) },
                         )
                     }
-                    if (state.results.size >= PAGE) {
+                    if (state.hasMore) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Box(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.Center) {
                                 GhostButton(if (state.loading) "Loading…" else "Load more games") {
-                                    state.offset += PAGE
+                                    state.offset = state.nextOffset
                                 }
                             }
                         }
@@ -318,7 +329,7 @@ fun SearchScreen(
                 }
             }
 
-            if (state.loading && state.results.isNotEmpty()) {
+            if (state.loading && visibleResults.isNotEmpty()) {
                 CircularProgressIndicator(
                     color = Accent,
                     strokeWidth = 2.dp,

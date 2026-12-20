@@ -8,6 +8,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,17 +19,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SdCard
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -45,8 +52,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -56,15 +65,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.libtorrent4j.LibTorrent
+import org.minerva.juno.BuildConfig
 import org.minerva.juno.app
+import org.minerva.juno.catching
+import org.minerva.juno.data.AppUpdater
 import org.minerva.juno.data.Downloads
 import org.minerva.juno.data.EmuCard
 import org.minerva.juno.data.TaskState
+import org.minerva.juno.data.humanBytes
+import org.minerva.juno.readable
 import org.minerva.juno.ui.theme.Accent
 import org.minerva.juno.ui.theme.Amber
 import org.minerva.juno.ui.theme.Body
 import org.minerva.juno.ui.theme.CardTitle
 import org.minerva.juno.ui.theme.Display
+import org.minerva.juno.ui.theme.Err
 import org.minerva.juno.ui.theme.Hair
 import org.minerva.juno.ui.theme.HairStrong
 import org.minerva.juno.ui.theme.Ink
@@ -85,9 +100,25 @@ class SettingsState {
     var granted by mutableStateOf(false)
 }
 
+class UpdateState {
+    var checking by mutableStateOf(false)
+    var latest by mutableStateOf<AppUpdater.ReleaseInfo?>(null)
+    var updateAvailable by mutableStateOf(false)
+    var downloading by mutableStateOf(false)
+    var downloadedBytes by mutableStateOf(0L)
+    var totalBytes by mutableStateOf(0L)
+    var readyApk by mutableStateOf<java.io.File?>(null)
+    var awaitingInstallPermission by mutableStateOf(false)
+    var statusMessage by mutableStateOf<String?>(null)
+    var error by mutableStateOf<String?>(null)
+    var bannerDismissedTag by mutableStateOf<String?>(null)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: SettingsState = remember { SettingsState() },
+    updateState: UpdateState = remember { UpdateState() },
     destinationLabel: String? = null,
     onChooseDestination: () -> Unit,
     onGrantCardAccess: () -> Unit = {},
@@ -395,7 +426,199 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. About
+            // 5. Updates (OTA)
+            SoftCard {
+                CardSectionHeader(
+                    icon = Icons.Outlined.SystemUpdate,
+                    tint = Accent,
+                    title = "Updates",
+                )
+                Spacer(Modifier.height(12.dp))
+
+                fun triggerInstall(apk: java.io.File) {
+                    if (AppUpdater.canInstallPackages(context)) {
+                        updateState.awaitingInstallPermission = false
+                        runCatching { AppUpdater.installApk(context, apk) }
+                            .onFailure { updateState.error = it.readable("Could not launch installer") }
+                    } else {
+                        updateState.awaitingInstallPermission = true
+                        updateState.statusMessage = "Allow installing apps from Juno, then return to finish"
+                        AppUpdater.openInstallPermissionSettings(context)
+                    }
+                }
+
+                fun checkForUpdate() {
+                    if (updateState.checking || updateState.downloading) return
+                    updateState.checking = true
+                    updateState.error = null
+                    updateState.statusMessage = null
+                    scope.launch {
+                        catching { AppUpdater.checkLatest() }
+                            .onSuccess { info ->
+                                updateState.latest = info
+                                val newer = AppUpdater.isNewer(info.version)
+                                updateState.updateAvailable = newer
+                                if (!newer) {
+                                    updateState.readyApk = null
+                                    updateState.statusMessage = "You're on the latest version (v${BuildConfig.VERSION_NAME})"
+                                }
+                            }
+                            .onFailure { updateState.error = it.readable("Couldn't check for updates") }
+                        updateState.checking = false
+                    }
+                }
+
+                fun startDownload(info: AppUpdater.ReleaseInfo) {
+                    if (updateState.downloading) return
+                    updateState.downloading = true
+                    updateState.error = null
+                    updateState.statusMessage = null
+                    updateState.downloadedBytes = 0L
+                    updateState.totalBytes = info.apkSize
+                    scope.launch {
+                        catching {
+                            AppUpdater.downloadApk(context, info) { done, total ->
+                                updateState.downloadedBytes = done
+                                updateState.totalBytes = total
+                            }
+                        }
+                            .onSuccess { apk ->
+                                updateState.readyApk = apk
+                                updateState.downloading = false
+                                triggerInstall(apk)
+                            }
+                            .onFailure {
+                                updateState.downloading = false
+                                updateState.error = it.readable("Update download failed")
+                            }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PanelHi)
+                        .border(1.dp, Hair, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = "Installed · v${BuildConfig.VERSION_NAME}",
+                        style = CardTitle,
+                        color = Ink,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val rel = updateState.latest
+                    when {
+                        updateState.downloading -> {
+                            val pct = if (updateState.totalBytes > 0L) {
+                                (updateState.downloadedBytes.toFloat() / updateState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
+                            Text(
+                                text = "Downloading ${rel?.tag ?: "update"}… ${(pct * 100).toInt()}%",
+                                style = Label,
+                                color = Accent,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { pct },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape),
+                                color = Accent,
+                                trackColor = Hair,
+                                strokeCap = StrokeCap.Round,
+                                gapSize = 0.dp,
+                                drawStopIndicator = {},
+                            )
+                            if (updateState.totalBytes > 0L) {
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    text = "${humanBytes(updateState.downloadedBytes)} / ${humanBytes(updateState.totalBytes)}",
+                                    style = MonoSmall,
+                                    color = Muted,
+                                )
+                            }
+                        }
+                        updateState.readyApk != null -> Text(
+                            text = "${rel?.tag ?: "Update"} downloaded & verified — ready to install",
+                            style = Label,
+                            color = Sage,
+                        )
+                        updateState.updateAvailable && rel != null -> {
+                            Text(
+                                text = buildString {
+                                    append("Update available · ${rel.tag}")
+                                    if (rel.apkSize > 0L) append(" (${humanBytes(rel.apkSize)})")
+                                },
+                                style = Label,
+                                color = Accent,
+                            )
+                            if (rel.notes.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = rel.notes,
+                                    style = Body.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                                    color = Muted,
+                                    maxLines = 5,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        updateState.checking -> Text(
+                            text = "Checking GitHub Releases…",
+                            style = Body.copy(fontSize = 12.5.sp),
+                            color = Muted,
+                        )
+                        updateState.error != null -> Text(
+                            text = updateState.error!!,
+                            style = Body.copy(fontSize = 12.5.sp),
+                            color = Err,
+                        )
+                        updateState.statusMessage != null -> Text(
+                            text = updateState.statusMessage!!,
+                            style = Label,
+                            color = Sage,
+                        )
+                        else -> Text(
+                            text = "Checks ${AppUpdater.REPO} releases on GitHub for new APKs.",
+                            style = Body.copy(fontSize = 12.5.sp),
+                            color = Muted,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val apk = updateState.readyApk
+                    val rel = updateState.latest
+                    when {
+                        apk != null -> PrimaryButton("Install update", icon = Icons.Outlined.Download) {
+                            triggerInstall(apk)
+                        }
+                        updateState.updateAvailable && rel?.apkUrl != null && !updateState.downloading -> {
+                            PrimaryButton("Download & Install", icon = Icons.Outlined.Download) {
+                                startDownload(rel)
+                            }
+                        }
+                    }
+                    if (!updateState.downloading) {
+                        GhostButton(
+                            text = if (updateState.checking) "Checking…" else "Check for updates",
+                            icon = Icons.Outlined.Refresh,
+                        ) { checkForUpdate() }
+                    }
+                    GhostButton("Latest release", icon = Icons.Outlined.OpenInNew) {
+                        AppUpdater.openReleasePage(context, rel?.htmlUrl ?: AppUpdater.LATEST_RELEASE_URL)
+                    }
+                }
+            }
+
+            // 6. About
             SoftCard {
                 CardSectionHeader(
                     icon = Icons.Outlined.Info,
@@ -403,7 +626,7 @@ fun SettingsScreen(
                     title = "About",
                 )
                 Spacer(Modifier.height(10.dp))
-                Text("Juno 0.1.0", style = CardTitle, color = Ink)
+                Text("Juno ${BuildConfig.VERSION_NAME}", style = CardTitle, color = Ink)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = "A cozy handheld client for the MiNERVA Archive. Juno pulls individual games from " +

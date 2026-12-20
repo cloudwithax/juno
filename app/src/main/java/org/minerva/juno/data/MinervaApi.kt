@@ -1,11 +1,14 @@
 package org.minerva.juno.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.minerva.juno.catching
 import java.util.concurrent.TimeUnit
 
 /**
@@ -24,8 +27,10 @@ object MinervaApi {
         .followRedirects(true)
         .build()
 
-    private val searchCache = object : LinkedHashMap<String, List<SearchHit>>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<SearchHit>>) = size > 24
+    private val cacheLock = Any()
+
+    private val searchCache = object : LinkedHashMap<String, List<SearchHit>>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<SearchHit>>) = size > 48
     }
     /** Search hits we've seen, so a record page outage doesn't block a download. */
     val recentHits = object : LinkedHashMap<Long, SearchHit>(4096, 0.75f, true) {
@@ -35,6 +40,12 @@ object MinervaApi {
     private val detailCache = object : LinkedHashMap<Long, RomDetail>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, RomDetail>) = size > 16
     }
+
+    data class SearchPage(
+        val hits: List<SearchHit>,
+        val hasMore: Boolean,
+        val nextOffset: Int,
+    )
 
     private val UA = "Juno/0.1 (Android; +https://minerva-archive.org)"
 
@@ -88,8 +99,8 @@ object MinervaApi {
     suspend fun filters(): Filters = withContext(Dispatchers.IO) {
         val o = JSONObject(get("$BASE/v1/api/rom/filters"))
         Filters(
-            groups = o.stringList("groups"),
-            consoles = o.stringList("consoles"),
+            groups = o.stringList("groups").filter(GameFilter::isPlayableGroup),
+            consoles = o.stringList("consoles").filter(GameFilter::isPlayableConsole),
             regions = o.stringList("regions"),
             manufacturers = o.stringList("manufacturers"),
         )
@@ -101,15 +112,21 @@ object MinervaApi {
         group: String? = null,
         console: String? = null,
         region: String? = null,
+        minSizeMb: Int? = null,
+        maxSizeMb: Int? = null,
+        tokenised: Boolean = false,
     ): List<SearchHit> = withContext(Dispatchers.IO) {
-        val cacheKey = "$query|$offset|$group|$console|$region"
-        searchCache[cacheKey]?.let { cached ->
-            cached.forEach { recentHits[it.id] = it }
+        val cacheKey = "$query|$offset|$group|$console|$region|$minSizeMb|$maxSizeMb|$tokenised"
+        synchronized(cacheLock) { searchCache[cacheKey] }?.let { cached ->
+            synchronized(cacheLock) { cached.forEach { recentHits[it.id] = it } }
             return@withContext cached
         }
 
         val sb = StringBuilder("$BASE/v1/api/rom/search?query=")
         sb.append(java.net.URLEncoder.encode(query.lowercase(), "UTF-8"))
+        if (tokenised) sb.append("&tokenised=true")
+        if (minSizeMb != null && minSizeMb >= 1) sb.append("&min_size=").append(minSizeMb)
+        if (maxSizeMb != null && maxSizeMb >= 1) sb.append("&max_size=").append(maxSizeMb)
         group?.let { sb.append("&group=").append(java.net.URLEncoder.encode(it, "UTF-8")) }
         console?.let { sb.append("&console=").append(java.net.URLEncoder.encode(it, "UTF-8")) }
         region?.let { sb.append("&region=").append(java.net.URLEncoder.encode(it, "UTF-8")) }
@@ -124,13 +141,139 @@ object MinervaApi {
                 add(SearchHit(o.optLong("id"), path, o.optString("magnet"), o.optInt("so_id", -1)))
             }
         }
-        searchCache[cacheKey] = parsed
-        parsed.forEach { recentHits[it.id] = it }
+        synchronized(cacheLock) {
+            searchCache[cacheKey] = parsed
+            parsed.forEach { recentHits[it.id] = it }
+        }
         parsed
     }
 
+    /**
+     * Game-first search: prioritizes clean retail games from No-Intro & Redump,
+     * applies console/Redump server-side `min_size` floors to drop 170B/250B disc
+     * keys and stubs before they leave the server, skips junk-saturated pages
+     * (soundtracks, e-Reader, Nintendo Music), and ranks best playable matches first.
+     */
+    suspend fun searchGames(
+        query: String,
+        offset: Int = 0,
+        group: String? = null,
+        console: String? = null,
+        region: String? = null,
+        distinctByTitle: Boolean = false,
+    ): SearchPage {
+        val q = query.trim()
+        val multiWord = q.contains(' ')
+
+        suspend fun fetchCleanStream(
+            targetGroup: String?,
+            startOffset: Int,
+            maxPages: Int,
+            tokenised: Boolean,
+        ): Triple<List<SearchHit>, Boolean, Int> {
+            val minMb = GameFilter.serverMinSizeMb(targetGroup, console)
+            val collected = ArrayList<SearchHit>()
+            var nativeCount = 0
+            var curOffset = startOffset
+            var hasMore = false
+            val allowExplicit = group != null
+
+            for (page in 0 until maxPages) {
+                val raw = search(
+                    query = q,
+                    offset = curOffset,
+                    group = targetGroup,
+                    console = console,
+                    region = region,
+                    minSizeMb = minMb,
+                    tokenised = tokenised,
+                )
+                hasMore = raw.size > 100
+                curOffset += 100
+                val clean = raw.filter { GameFilter.isPlayableGame(it, q, allowExplicit) }
+                collected.addAll(clean)
+                nativeCount += clean.count { GameFilter.isNativeRetail(it.fullPath) }
+                if (!hasMore || nativeCount >= 16 || collected.size >= 36) break
+            }
+            return Triple(collected, hasMore, curOffset)
+        }
+
+        if (group != null) {
+            val maxPages = if (offset == 0) 4 else 2
+            var (rawClean, hasMore, nextOffset) = fetchCleanStream(group, offset, maxPages, multiWord)
+            if (rawClean.isEmpty() && multiWord && offset == 0) {
+                val retry = fetchCleanStream(group, 0, 2, tokenised = false)
+                rawClean = retry.first
+                hasMore = retry.second
+                nextOffset = retry.third
+            }
+            val ranked = GameFilter.filterAndRank(
+                hits = rawClean,
+                query = q,
+                allowExplicitGroup = true,
+                distinctByTitle = distinctByTitle,
+            )
+            return SearchPage(ranked, hasMore, nextOffset)
+        }
+
+        // Unfiltered query: search No-Intro + Redump in parallel so clean retail
+        // games surface first instead of TOSEC calculators, C64 demos, or MAME PNGs.
+        val (niRes, rdRes) = coroutineScope {
+            val niJob = async {
+                catching {
+                    fetchCleanStream("No-Intro", offset, if (offset == 0) 4 else 1, multiWord)
+                }
+            }
+            val rdJob = async {
+                catching {
+                    fetchCleanStream("Redump", offset, if (offset == 0) 2 else 1, multiWord)
+                }
+            }
+            niJob.await() to rdJob.await()
+        }
+        if (niRes.isFailure && rdRes.isFailure) {
+            throw niRes.exceptionOrNull()!!
+        }
+        val ni = niRes.getOrDefault(Triple(emptyList(), false, offset + 100))
+        val rd = rdRes.getOrDefault(Triple(emptyList(), false, offset + 100))
+
+        val combined = ArrayList<SearchHit>(ni.first.size + rd.first.size)
+        combined.addAll(ni.first)
+        combined.addAll(rd.first)
+
+        // Fallback to unfiltered archive only if No-Intro + Redump found very few games
+        // (e.g., arcade-only FinalBurn Neo / MAME titles, DOS, or English translations).
+        var fallbackMore = false
+        if (combined.size < 4 && offset == 0) {
+            val extra = catching {
+                fetchCleanStream(null, 0, 1, multiWord)
+            }.getOrDefault(Triple(emptyList(), false, 100))
+            combined.addAll(extra.first)
+            fallbackMore = extra.second
+        }
+
+        // If strict multi-word tokenised search returned zero games on page 0, retry loosely.
+        if (combined.isEmpty() && multiWord && offset == 0) {
+            val loose = catching {
+                fetchCleanStream(null, 0, 1, tokenised = false)
+            }.getOrDefault(Triple(emptyList(), false, 100))
+            combined.addAll(loose.first)
+            fallbackMore = loose.second
+        }
+
+        val ranked = GameFilter.filterAndRank(
+            hits = combined,
+            query = q,
+            allowExplicitGroup = false,
+            distinctByTitle = distinctByTitle,
+        )
+        val hasMore = ni.second || rd.second || fallbackMore
+        val nextOffset = maxOf(ni.third, rd.third)
+        return SearchPage(ranked, hasMore, nextOffset)
+    }
+
     suspend fun detail(id: Long): RomDetail = withContext(Dispatchers.IO) {
-        detailCache[id]?.let { return@withContext it }
+        synchronized(cacheLock) { detailCache[id] }?.let { return@withContext it }
         val html = get("$BASE/rom?id=$id")
         val json = Regex("""<script[^>]*id=["']rom-data["'][^>]*>([\s\S]*?)</script>""")
             .find(html)?.groupValues?.get(1)?.trim()
@@ -139,7 +282,9 @@ object MinervaApi {
                 require(start >= 0) { "Unexpected detail page" }
                 html.substring(start + "window.rom = ".length).substringBefore(";\n").trim()
             }
-        RomDetail.fromPageJson(JSONObject(json)).also { detailCache[id] = it }
+        RomDetail.fromPageJson(JSONObject(json)).also { detail ->
+            synchronized(cacheLock) { detailCache[id] = detail }
+        }
     }
 
     /** The public tracker set the archive appends to its own magnet links. */

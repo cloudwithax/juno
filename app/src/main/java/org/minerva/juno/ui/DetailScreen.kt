@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.withTimeoutOrNull
 import org.minerva.juno.catching
+import org.minerva.juno.data.GameFilter
 import org.minerva.juno.data.MinervaApi
 import org.minerva.juno.data.RomDetail
 import org.minerva.juno.data.SearchHit
@@ -66,6 +67,7 @@ import org.minerva.juno.ui.theme.Bg
 import org.minerva.juno.ui.theme.Body
 import org.minerva.juno.ui.theme.CardTitle
 import org.minerva.juno.ui.theme.Display
+import org.minerva.juno.ui.theme.Err
 import org.minerva.juno.ui.theme.Hair
 import org.minerva.juno.ui.theme.Ink
 import org.minerva.juno.ui.theme.Label
@@ -93,6 +95,7 @@ fun DetailScreen(
     var similar by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmLarge by remember { mutableStateOf(false) }
+    var confirmSmall by remember { mutableStateOf(false) }
     var reload by remember { mutableStateOf(0) }
     var stale by remember { mutableStateOf(false) }
 
@@ -125,7 +128,13 @@ fun DetailScreen(
                 .joinToString(" ")
             if (words.length >= 3) {
                 similar = catching {
-                    MinervaApi.search(words, 0, rom.group, rom.console)
+                    MinervaApi.searchGames(
+                        query = words,
+                        offset = 0,
+                        group = rom.group,
+                        console = rom.console,
+                        distinctByTitle = true,
+                    ).hits
                 }.getOrDefault(emptyList()).filter { it.id != rom.id }.take(18)
             }
         }.onFailure {
@@ -182,6 +191,13 @@ fun DetailScreen(
     }
 
     var showHashes by remember { mutableStateOf(false) }
+    val minExpected = remember(rom.console, rom.fullPath) {
+        GameFilter.minExpectedBytes(rom.console, rom.fullPath)
+    }
+    val suspiciouslySmall = rom.size > 0L && rom.size < minExpected
+    LaunchedEffect(rom.id, suspiciouslySmall) {
+        if (suspiciouslySmall) GameFilter.rejectSmallId(rom.id)
+    }
 
     LazyColumn(Modifier.fillMaxSize()) {
         item { TitleHero(rom, onBack) }
@@ -190,6 +206,15 @@ fun DetailScreen(
             Column(Modifier.padding(horizontal = 20.dp)) {
                 if (stale) {
                     RecordNotice { reload++ }
+                    Spacer(Modifier.height(14.dp))
+                }
+
+                if (suspiciouslySmall) {
+                    SmallFileNotice(
+                        actualSize = rom.size,
+                        minExpected = minExpected,
+                        consoleLabel = consoleBadge(rom.console),
+                    )
                     Spacer(Modifier.height(14.dp))
                 }
 
@@ -218,6 +243,7 @@ fun DetailScreen(
                         )
                         .clickable {
                             if (!ready) onChooseDestination()
+                            else if (suspiciouslySmall) confirmSmall = true
                             else if (rom.size > 2L * 1024 * 1024 * 1024) confirmLarge = true
                             else onDownload(rom)
                         }
@@ -434,6 +460,37 @@ fun DetailScreen(
         item { Spacer(Modifier.height(28.dp)) }
     }
 
+    if (confirmSmall) {
+        AlertDialog(
+            onDismissRequest = { confirmSmall = false },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = Panel,
+            titleContentColor = Ink,
+            textContentColor = Muted,
+            title = {
+                Text("Unusually small file (${humanBytes(rom.size)})", style = Title, color = Ink)
+            },
+            text = {
+                Text(
+                    "Typical ${consoleBadge(rom.console)} games are at least ${humanBytes(minExpected)}. " +
+                        "This file may be a disc key, patch, or metadata stub instead of a playable game. Download anyway?",
+                    style = Body,
+                    color = Muted,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmSmall = false; onDownload(rom) }) {
+                    Text("Download anyway", style = Label, color = Err)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmSmall = false }) {
+                    Text("Cancel", style = Label, color = Muted)
+                }
+            },
+        )
+    }
+
     if (confirmLarge) {
         AlertDialog(
             onDismissRequest = { confirmLarge = false },
@@ -477,6 +534,33 @@ private fun BackButton(onBack: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = Ink, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun SmallFileNotice(actualSize: Long, minExpected: Long, consoleLabel: String) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Err.copy(alpha = 0.13f))
+            .border(1.dp, Err.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.WarningAmber,
+            contentDescription = null,
+            tint = Err,
+            modifier = Modifier.size(18.dp).padding(top = 1.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = "Unusually small file (${humanBytes(actualSize)}) — typical $consoleLabel games are at least " +
+                "${humanBytes(minExpected)}. This looks like a key, patch, or stub rather than the full game.",
+            style = Body.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+            color = Err,
+        )
     }
 }
 

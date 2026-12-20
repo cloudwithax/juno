@@ -105,6 +105,10 @@ class Store(context: Context) {
         get() = prefs.getLong("shelves_at", 0L)
         set(value) = prefs.edit().putLong("shelves_at", value).apply()
 
+    var shelvesSchema: Int
+        get() = prefs.getInt("shelves_schema", 0)
+        set(value) = prefs.edit().putInt("shelves_schema", value).apply()
+
     fun loadShelves(): Map<String, List<SearchHit>> = runCatching {
         val root = org.json.JSONObject(shelvesFile.readText())
         buildMap {

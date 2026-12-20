@@ -25,9 +25,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SportsEsports
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -58,7 +60,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.minerva.juno.app
 import org.minerva.juno.catching
+import org.minerva.juno.data.AppUpdater
 import org.minerva.juno.data.Downloads
+import org.minerva.juno.data.GameFilter
 import org.minerva.juno.data.MinervaApi
 import org.minerva.juno.data.SearchHit
 import org.minerva.juno.data.Task
@@ -81,6 +85,8 @@ import org.minerva.juno.ui.theme.Sage
 import org.minerva.juno.ui.theme.Title
 import org.minerva.juno.ui.theme.Wordmark
 import org.minerva.juno.ui.theme.consoleColor
+
+private const val SHELVES_SCHEMA = 2
 
 private data class RowDef(val title: String, val query: String, val group: String? = null)
 
@@ -129,6 +135,9 @@ class DiscoverState {
 @Composable
 fun DiscoverScreen(
     state: DiscoverState = remember { DiscoverState() },
+    availableUpdate: AppUpdater.ReleaseInfo? = null,
+    onOpenUpdate: () -> Unit = {},
+    onDismissUpdate: () -> Unit = {},
     onOpenRom: (Long) -> Unit,
     onSearch: () -> Unit,
     onTransfers: () -> Unit,
@@ -142,15 +151,21 @@ fun DiscoverScreen(
         if (state.initialized && state.forceRefresh == 0 && state.rows.isNotEmpty()) {
             return@LaunchedEffect
         }
-        // Render whatever we saw last time immediately…
+        // Render whatever we saw last time immediately (filtered through GameFilter)…
         val cached = withContext(Dispatchers.IO) { store.loadShelves() }
         val age = System.currentTimeMillis() - store.shelvesRefreshedAt
-        cached.forEach { (title, hits) -> state.rows[title] = hits }
+        val schemaCurrent = store.shelvesSchema >= SHELVES_SCHEMA
+        cached.forEach { (title, hits) ->
+            val q = rowDefs.firstOrNull { it.title == title }?.query.orEmpty()
+            val clean = GameFilter.filterAndRank(hits, q, allowExplicitGroup = true, distinctByTitle = true)
+            if (clean.isNotEmpty()) state.rows[title] = clean
+        }
         cached.values.flatten().forEach { MinervaApi.recentHits[it.id] = it }
-        state.featured = pickFeatured(cached)
+        state.featured = pickFeatured(state.rows)
 
-        val stale = cached.isEmpty() ||
-            rowDefs.any { cached[it.title].isNullOrEmpty() } ||
+        val stale = !schemaCurrent ||
+            cached.isEmpty() ||
+            rowDefs.any { state.rows[it.title].isNullOrEmpty() } ||
             age > 6 * 60 * 60 * 1000L
         if (stale || state.forceRefresh > 0) {
             // …then refresh gently; the archive dislikes a stampede.
@@ -160,10 +175,15 @@ fun DiscoverScreen(
                 rowDefs.forEach { def ->
                     launch {
                         gate.withPermit {
-                            val hits = catching {
-                                MinervaApi.search(def.query, 0, def.group)
-                            }.getOrDefault(emptyList())
-                            val shelf = hits.filter { it.fileName.length > 3 }.take(20)
+                            val page = catching {
+                                MinervaApi.searchGames(
+                                    query = def.query,
+                                    offset = 0,
+                                    group = def.group,
+                                    distinctByTitle = true,
+                                )
+                            }.getOrNull()
+                            val shelf = page?.hits?.filter { it.fileName.length > 3 }?.take(20).orEmpty()
                             if (shelf.isNotEmpty()) {
                                 state.rows[def.title] = shelf
                                 withContext(Dispatchers.IO) { store.saveShelf(def.title, shelf) }
@@ -174,6 +194,7 @@ fun DiscoverScreen(
             }
             state.featured = pickFeatured(state.rows)
             store.shelvesRefreshedAt = System.currentTimeMillis()
+            store.shelvesSchema = SHELVES_SCHEMA
         }
         state.refreshing = false
         state.initialized = true
@@ -188,6 +209,53 @@ fun DiscoverScreen(
                 onSearch = onSearch,
                 onRefresh = { state.forceRefresh++ },
             )
+        }
+
+        if (availableUpdate != null) {
+            item(key = "update-${availableUpdate.tag}") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 20.dp, top = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Accent.copy(alpha = 0.14f))
+                        .border(1.dp, Accent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenUpdate)
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.SystemUpdate,
+                        contentDescription = null,
+                        tint = Accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Juno ${availableUpdate.tag} is available",
+                            style = CardTitle.copy(fontSize = 13.sp),
+                            color = Ink,
+                        )
+                        Text(
+                            text = "Tap to view release and update",
+                            style = Body.copy(fontSize = 11.5.sp),
+                            color = Muted,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Bg.copy(alpha = 0.45f))
+                            .clickable(onClick = onDismissUpdate),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Outlined.Close, "Dismiss", tint = Muted, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
         }
 
         if (active.isNotEmpty()) {
